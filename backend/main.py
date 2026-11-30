@@ -2786,14 +2786,25 @@ def aggiorna_evento_attivo(event_id):
 
 
 def programma_controllo_risultati(evento):
-    signal = getattr(app.state, "segnale_monitor_risultati", None)
-    event_ids = getattr(app.state, "eventi_monitor_risultati", None)
-    if signal is None or event_ids is None:
+    loop = getattr(app.state, "loop_monitor_risultati", None)
+    if loop is None or loop.is_closed():
         return
-    if evento.stato == "attivo" and evento.url_risultati:
-        event_ids.add(evento.id)
+    loop.call_soon_threadsafe(
+        _aggiorna_evento_monitor_su_loop,
+        evento.id,
+        evento.stato == "attivo" and bool(evento.url_risultati),
+    )
+
+
+def _aggiorna_evento_monitor_su_loop(event_id, attivo):
+    event_ids = getattr(app.state, "eventi_monitor_risultati", None)
+    signal = getattr(app.state, "segnale_monitor_risultati", None)
+    if event_ids is None or signal is None:
+        return
+    if attivo:
+        event_ids.add(event_id)
     else:
-        event_ids.discard(evento.id)
+        event_ids.discard(event_id)
     signal.set()
 
 
@@ -2817,6 +2828,7 @@ async def _monitor_risultati_finali():
 
 @app.on_event("startup")
 async def avvia_monitor_risultati_finali():
+    app.state.loop_monitor_risultati = asyncio.get_running_loop()
     app.state.eventi_monitor_risultati = set()
     app.state.segnale_monitor_risultati = asyncio.Event()
     db = SessionLocal()

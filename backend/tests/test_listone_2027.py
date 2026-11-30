@@ -1,4 +1,5 @@
 import json
+import asyncio
 import os
 import shutil
 import subprocess
@@ -58,6 +59,8 @@ from main import (
     chiudi_mercato_lega,
     calcola_punti,
     aggiorna_risultati_finali_evento,
+    app,
+    programma_controllo_risultati,
     crea_evento_catalogo,
     create_league,
     lista_atleti,
@@ -159,6 +162,25 @@ class Listone2027Tests(unittest.TestCase):
 
         self.db.commit()
         return user, league, squad, athletes
+
+    def test_sync_event_update_wakes_the_async_results_monitor_safely(self):
+        previous_state = dict(app.state._state)
+
+        async def verify_dispatch():
+            app.state.loop_monitor_risultati = asyncio.get_running_loop()
+            app.state.eventi_monitor_risultati = set()
+            app.state.segnale_monitor_risultati = asyncio.Event()
+            event = SimpleNamespace(id=812, stato="attivo", url_risultati="https://rollergames.invalid/index.php")
+            programma_controllo_risultati(event)
+            await asyncio.sleep(0)
+            self.assertEqual(app.state.eventi_monitor_risultati, {812})
+            self.assertTrue(app.state.segnale_monitor_risultati.is_set())
+
+        try:
+            asyncio.run(verify_dispatch())
+        finally:
+            app.state._state.clear()
+            app.state._state.update(previous_state)
 
     def test_new_league_starts_with_market_open_with_or_without_current_event(self):
         user = User(username="creator-test", password="test", is_admin=1, email_verificata=1)

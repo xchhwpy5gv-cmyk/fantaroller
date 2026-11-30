@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Column, DateTime, Float, Index, Integer, String, ForeignKey, Table, UniqueConstraint
+from sqlalchemy import Boolean, Column, DateTime, Float, Index, Integer, String, Text, ForeignKey, Table, UniqueConstraint
 from sqlalchemy.orm import declarative_base, relationship
 
 Base = declarative_base()
@@ -57,6 +57,18 @@ class EventoCatalogo(Base):
     data_evento = Column(String, nullable=True)
     url_risultati = Column(String, nullable=True)
     stato = Column(String, default="disponibile", nullable=False)
+
+class RisultatoGaraFinale(Base):
+    __tablename__ = "risultati_gare_finali"
+    id = Column(Integer, primary_key=True, index=True)
+    evento_id = Column(Integer, ForeignKey("eventi_catalogo.id"), nullable=False)
+    index_url = Column(String, nullable=False)
+    url = Column(String, nullable=False)
+    categoria = Column(String, nullable=False)
+    risultati_json = Column(Text, nullable=True)
+    atteso = Column(Boolean, nullable=False, default=True)
+    aggiornato_il = Column(DateTime(timezone=True), nullable=True)
+    __table_args__ = (UniqueConstraint("evento_id", "url", name="uq_risultato_finale_evento_url"),)
 
 class EventoLega(Base):
     __tablename__ = "eventi_leghe"

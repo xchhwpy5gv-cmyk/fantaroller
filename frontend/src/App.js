@@ -2532,7 +2532,6 @@ function Admin({ token }) {
   const [gareSelezionate, setGareSelezionate] = useState([]);
   const [nuovaUrl, setNuovaUrl] = useState("");
   const [nuovaCategoria, setNuovaCategoria] = useState("Junior Maschi");
-  const [nuovoMoltiplicatore, setNuovoMoltiplicatore] = useState("1.2");
   const [nuovoEvento, setNuovoEvento] = useState("");
   const [urlIndex, setUrlIndex] = useState("");
   const [nomeEventoIndex, setNomeEventoIndex] = useState("");
@@ -2577,7 +2576,12 @@ function Admin({ token }) {
     if (!eventsResponse.ok) throw new Error("Non riesco ad aggiornare l'elenco degli eventi.");
     setEventiCatalogo(await eventsResponse.json());
   }, [token]);
-  useEffect(() => { caricaEventiCatalogo(); }, [caricaEventiCatalogo]);
+  useEffect(() => {
+    const refreshEvents = () => caricaEventiCatalogo().catch(() => {});
+    refreshEvents();
+    const refresh = setInterval(refreshEvents, 60000);
+    return () => clearInterval(refresh);
+  }, [caricaEventiCatalogo]);
 
   const gestisciEventoGlobale = async (eventoId, azione) => {
     const conferme = {
@@ -2698,7 +2702,7 @@ function Admin({ token }) {
         setMessaggio(data.detail || `Il server ha rifiutato la richiesta (errore ${res.status}).`);
         return;
       }
-      const messaggioSuccesso = eventoEditId ? (eventoEditSoloNome ? "Nome dell'evento aggiornato." : "Evento aggiornato.") : `Evento "${data.nome}" creato nel catalogo.`;
+      const messaggioSuccesso = eventoEditId ? (eventoEditSoloNome ? "Evento e link classifiche aggiornati." : "Evento aggiornato.") : `Evento "${data.nome}" creato nel catalogo.`;
       setMessaggio(messaggioSuccesso);
       setNomeCatalogo(""); setDescrizioneCatalogo(""); setDataCatalogo(""); setUrlCatalogo(""); setEventoEditId(null); setEventoEditSoloNome(false);
       try {
@@ -2719,7 +2723,7 @@ function Admin({ token }) {
   };
 
   const aggiungiGara = async () => {
-    const res = await fetch(`${API}/admin/aggiungi-gara?url=${encodeURIComponent(nuovaUrl)}&categoria=${encodeURIComponent(nuovaCategoria)}&moltiplicatore=${nuovoMoltiplicatore}&evento=${encodeURIComponent(nuovoEvento)}`, { method: "POST", headers: { Authorization: `Bearer ${token}` } });
+    const res = await fetch(`${API}/admin/aggiungi-gara?url=${encodeURIComponent(nuovaUrl)}&categoria=${encodeURIComponent(nuovaCategoria)}&moltiplicatore=1&evento=${encodeURIComponent(nuovoEvento)}`, { method: "POST", headers: { Authorization: `Bearer ${token}` } });
     const data = await res.json(); setMessaggio(data.message); setNuovaUrl(""); setNuovoEvento(""); caricaGare();
   };
 
@@ -2820,28 +2824,46 @@ function Admin({ token }) {
       </div>
 
       <div className="card">
-        <div className="card-title"><Icon name="calendar" className="inline-icon" /> {eventoEditId ? (eventoEditSoloNome ? "Rinomina evento" : "Modifica evento globale") : "Catalogo eventi globali"}</div>
+        <div className="card-title"><Icon name="calendar" className="inline-icon" /> {eventoEditId ? (eventoEditSoloNome ? "Modifica evento e classifiche" : "Modifica evento globale") : "Catalogo eventi globali"}</div>
         <p style={{ color: theme.textSub, fontSize: 13 }}>Rendi corrente un evento per tutte le leghe con un solo comando. La preparazione non cambia rose, budget, punti o partecipanti.</p>
         <input className="input" placeholder="Nome manifestazione" value={nomeCatalogo} onChange={e => setNomeCatalogo(e.target.value)} />
-        {eventoEditSoloNome && <p style={{ color: theme.textMuted, fontSize: 12 }}>Puoi aggiornare solo nome e data. Rose, budget, competizioni e valori dei punteggi restano invariati.</p>}
+        {eventoEditSoloNome && <p style={{ color: theme.textMuted, fontSize: 12 }}>Puoi aggiornare anche il link ufficiale delle classifiche. I risultati finali verranno controllati automaticamente; rose, budget e regole restano invariati.</p>}
         <input className="input" placeholder="Descrizione (facoltativa)" value={descrizioneCatalogo} onChange={e => setDescrizioneCatalogo(e.target.value)} disabled={eventoEditSoloNome} />
         <label style={{ display: "block", color: theme.textSub, fontSize: 12, marginBottom: 6 }} htmlFor="catalogo-data-evento">{eventoEditSoloNome ? "Data dell'evento" : "Data e ora di inizio (ora italiana)"}</label>
         <input ref={dataEventoInputRef} id="catalogo-data-evento" className="input" type={eventoEditSoloNome ? "date" : "datetime-local"} aria-label="Data dell'evento" value={dataCatalogo} onChange={e => setDataCatalogo(e.target.value)} />
         {!eventoEditSoloNome && <p style={{ color: theme.textMuted, fontSize: 11, margin: "-6px 0 12px" }}>L’orario è necessario per inviare i promemoria. Gli eventi già salvati con la sola data non ricevono avvisi finché non vengono aggiornati.</p>}
-        <input className="input" placeholder="Link ai risultati (facoltativo)" value={urlCatalogo} onChange={e => setUrlCatalogo(e.target.value)} disabled={eventoEditSoloNome} />
-        <button className="btn btn-primary" disabled={!nomeCatalogo.trim()} onClick={creaEventoCatalogo}>{eventoEditId ? (eventoEditSoloNome ? "Salva nome" : "Salva modifiche") : "Aggiungi al catalogo"}</button>
+        <input className="input" placeholder="Link ufficiale RollerGames (pagina index)" value={urlCatalogo} onChange={e => setUrlCatalogo(e.target.value)} />
+        <p style={{ color: theme.textMuted, fontSize: 11, margin: "-6px 0 12px" }}>Il controllo automatico importa solo le classifiche finali pubblicate e applica i punti del regolamento, senza moltiplicatori.</p>
+        <button className="btn btn-primary" disabled={!nomeCatalogo.trim()} onClick={creaEventoCatalogo}>{eventoEditId ? (eventoEditSoloNome ? "Salva evento e link" : "Salva modifiche") : "Aggiungi al catalogo"}</button>
         {eventoEditId && <button className="btn btn-danger" style={{ marginLeft: 8 }} onClick={() => { setEventoEditId(null); setEventoEditSoloNome(false); setNomeCatalogo(""); setDescrizioneCatalogo(""); setDataCatalogo(""); setUrlCatalogo(""); }}>Annulla</button>}
         {eventiCatalogo.map(evento => (
           <div key={evento.id} style={{ padding: "12px 0", borderBottom: `1px solid ${theme.border}` }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <div><strong>{evento.nome}</strong><span style={{ color: theme.textMuted, fontSize: 12, marginLeft: 8 }}>{eventDateTimeLabel(evento.data_evento)} · {evento.stato}</span></div>
               <div style={{ display: "flex", gap: 6 }}>
-                {evento.modificabile && <button className="btn btn-blue" onClick={() => { setEventoEditId(evento.id); setEventoEditSoloNome(!!evento.utilizzato); setNomeCatalogo(evento.nome); setDescrizioneCatalogo(evento.descrizione || ""); setDataCatalogo(evento.utilizzato ? String(evento.data_evento || "").slice(0, 10) : eventDateTimeInput(evento.data_evento)); setUrlCatalogo(evento.url_risultati || ""); }}>{evento.utilizzato ? "Modifica nome e data" : "Modifica"}</button>}
+                {evento.modificabile && <button className="btn btn-blue" onClick={() => { setEventoEditId(evento.id); setEventoEditSoloNome(!!evento.utilizzato); setNomeCatalogo(evento.nome); setDescrizioneCatalogo(evento.descrizione || ""); setDataCatalogo(evento.utilizzato ? String(evento.data_evento || "").slice(0, 10) : eventDateTimeInput(evento.data_evento)); setUrlCatalogo(evento.url_risultati || ""); }}>{evento.utilizzato ? "Modifica evento e link" : "Modifica"}</button>}
                 {evento.stato === "disponibile" && <button className="btn btn-primary" onClick={() => gestisciEventoGlobale(evento.id, "attiva-globale")}>Rendi corrente per tutte le leghe</button>}
                 {evento.stato === "attivo" && <button className="btn btn-success" disabled={!evento.avviabile_globalmente} onClick={() => gestisciEventoGlobale(evento.id, "avvia-globale")}>Avvia evento per tutte le leghe</button>}
                 {evento.stato === "attivo" && <button className="btn btn-danger" disabled={evento.archiviabile === false} onClick={() => gestisciEventoGlobale(evento.id, "rimuovi-globale")}>Rimuovi evento corrente</button>}
                 {evento.archiviabile && evento.stato === "disponibile" && <button className="btn btn-danger" onClick={() => archiviaEventoCatalogo(evento.id)}>Archivia</button>}
               </div>
+            {!!evento.url_risultati && evento.stato === "attivo" && !evento.risultati_live?.classifiche_totali && (
+              <div style={{ marginTop: 8, color: theme.textSub, fontSize: 12 }}>
+                Monitoraggio attivo · in attesa delle classifiche finali RollerGames
+              </div>
+            )}
+            {!!evento.risultati_live?.classifiche_totali && (
+              <div style={{ marginTop: 8, color: evento.risultati_live.completo ? theme.green : theme.textSub, fontSize: 12 }}>
+                Classifiche finali lette: {evento.risultati_live.classifiche_pronte}/{evento.risultati_live.classifiche_totali}
+                {evento.risultati_live.completo ? " · tutte quelle pubblicate finora sono state lette" : " · monitoraggio e punteggi live in aggiornamento"}
+                {!!evento.risultati_live.atleti_non_abbinati_count && (
+                  <div style={{ color: theme.yellow, marginTop: 4 }}>
+                    {evento.risultati_live.atleti_non_abbinati_count} nomi non abbinati al listone
+                    {evento.risultati_live.atleti_non_abbinati?.length > 0 && `: ${evento.risultati_live.atleti_non_abbinati.slice(0, 5).map(row => row.atleta).join(", ")}`}
+                  </div>
+                )}
+              </div>
+            )}
             </div>
             {evento.stato === "attivo" && !evento.avviabile_globalmente && <p style={{ color: theme.textMuted, fontSize: 12, margin: "8px 0" }}>Per avviare l'evento in tutte le leghe, ogni mercato deve essere chiuso e le eventuali transizioni devono essere autorizzate.</p>}
             {!!evento.leghe_associate?.length && (
@@ -2859,7 +2881,8 @@ function Admin({ token }) {
                         aggiornaFaseAdmin(`/admin/competizioni/${association.competizione_id}/autorizza-transizione`);
                       }}>{association.modalita_economica === "reset" ? "Autorizza (reset rosa e budget)" : "Autorizza nuova competizione"}</button>}
                       {association.competizione_id && association.fase === "in_corso" && <button className="btn btn-blue" onClick={() => aggiornaFaseAdmin(`/league/competizione/avanza?league_id=${association.league_id}`)}>Segna risultati inseriti</button>}
-                      {association.competizione_id && association.fase === "risultati_inseriti" && <button className="btn btn-blue" onClick={() => aggiornaFaseAdmin(`/admin/competizioni/${association.competizione_id}/calcola-punti`)}>Registra punti calcolati</button>}
+                      {association.competizione_id && association.fase === "in_corso" && evento.risultati_live?.classifiche_pronte > 0 && <button className="btn btn-blue" onClick={() => caricaAnteprimaCompetizione(association.competizione_id)}>Anteprima live</button>}
+                      {association.competizione_id && association.fase === "risultati_inseriti" && <button className="btn btn-blue" onClick={() => aggiornaFaseAdmin(`/admin/competizioni/${association.competizione_id}/calcola-punti`)}>Conferma classifiche e punti</button>}
                       {association.competizione_id && ["punteggi_calcolati", "finalizzato"].includes(association.fase) && <button className="btn btn-blue" onClick={() => caricaAnteprimaCompetizione(association.competizione_id)}>Anteprima risultati</button>}
                       {association.competizione_id && association.fase === "punteggi_calcolati" && <button className="btn btn-success" onClick={() => aggiornaFaseAdmin(`/admin/competizioni/${association.competizione_id}/finalizza?conferma=true`, true)}>Finalizza risultati</button>}
                     </div>
@@ -2899,10 +2922,6 @@ function Admin({ token }) {
           <select className="select" value={nuovaCategoria} onChange={e => setNuovaCategoria(e.target.value)}>
             {categorie.map(c => <option key={c} value={c}>{c}</option>)}
           </select>
-          <select className="select" value={nuovoMoltiplicatore} onChange={e => setNuovoMoltiplicatore(e.target.value)}>
-            <option value="1.2">×1.2 (veloce/lunga)</option>
-            <option value="1.5">×1.5 (media)</option>
-          </select>
         </div>
         <button className="btn btn-primary" onClick={aggiungiGara}>Aggiungi Gara</button>
       </div>
@@ -2924,7 +2943,7 @@ function Admin({ token }) {
               </div>
               {eventiAperti[evento] && (
                 <table className="table">
-                  <thead><tr><th style={{ width: 40 }}><Icon name="check" size={14} /></th><th>Categoria</th><th>Molt.</th><th></th></tr></thead>
+                  <thead><tr><th style={{ width: 40 }}><Icon name="check" size={14} /></th><th>Categoria</th><th></th></tr></thead>
                   <tbody>
                     {gare.filter(g => g.evento === evento).map(g => (
                       <tr key={g.id} style={{ background: gareSelezionate.includes(g.id) ? "#f9731610" : "" }}>
@@ -2933,7 +2952,6 @@ function Admin({ token }) {
                           else setGareSelezionate(gareSelezionate.filter(id => id !== g.id));
                         }} /></td>
                         <td><span className="badge badge-blue">{g.categoria}</span></td>
-                        <td><span className="badge badge-orange">×{g.moltiplicatore}</span></td>
                         <td><button className="btn btn-danger" style={{ padding: "4px 8px", fontSize: 11 }} onClick={() => eliminaGara(g.id)}>Elimina</button></td>
                       </tr>
                     ))}

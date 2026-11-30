@@ -4,6 +4,8 @@ import html
 import math
 import secrets
 import unicodedata
+import asyncio
+import logging
 from pathlib import Path
 from database import engine, SessionLocal
 from fastapi import FastAPI, Depends, Header, HTTPException
@@ -13,7 +15,8 @@ from sqlalchemy import create_engine, inspect as sqlalchemy_inspect, text
 from models import (Base, User, Athlete, Squadra, Impostazioni, Gara, PuntiEvento, League,
                     Messaggio, squadra_atleti, EventoCatalogo, CompetizioneLega,
                     EventoLega, RosaCompetizione, PuntiCompetizione, RisultatoPartecipante,
-                    ClassificaCompetizione, CorrezioneRisultato, TransazioneMercato)
+                    ClassificaCompetizione, CorrezioneRisultato, TransazioneMercato,
+                    RisultatoGaraFinale)
 from schemas import (UserCreate, UserLogin, PasswordResetRequest, PasswordResetConfirm, Token, AggiornaPrezzoRequest, AggiungiEmailRequest,
                      LeagueCreate, AggiungiAtletaManualeRequest, EventoCatalogoCreate,
                      SelezionaEventoRequest, AssociaEventoLegheRequest,
@@ -27,6 +30,11 @@ import secrets as secrets_lib
 import os
 import uuid
 from urllib.parse import quote, urlparse
+from live_results import (final_classification_links, match_unique_athlete,
+                          normalize_name, parse_final_classification, points_for_place)
+
+logger = logging.getLogger(__name__)
+ROLLERGAMES_HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 def nuova_chiave_operazione(value):
     return value.strip() if isinstance(value, str) and value.strip() else str(uuid.uuid4())
@@ -1049,20 +1057,6 @@ def calcola_punti(evento: str = None, utente=Depends(get_utente_corrente), db=De
     import re
     from collections import defaultdict
 
-    def punti_base(pos):
-        pos = int(pos)
-        if pos == 1: return 100
-        elif pos == 2: return 85
-        elif pos == 3: return 75
-        elif pos == 4: return 65
-        elif pos == 5: return 55
-        elif pos <= 10: return 50 - (pos-6)*5
-        elif pos <= 20: return 20
-        else: return 5
-
-    def normalizza_nome(nome):
-        return nome.lower().replace("ò", "o").replace("ó", "o").replace("'", "").replace("?", "").replace("frige", "frigo").strip()
-
     gare = db.query(Gara).filter(Gara.evento == evento).all() if evento else db.query(Gara).all()
     if not gare:
         raise HTTPException(status_code=409, detail="Non ci sono gare configurate da ricalcolare; i punti sono rimasti invariati")
@@ -1076,6 +1070,7 @@ def calcola_punti(evento: str = None, utente=Depends(get_utente_corrente), db=De
             soup = BeautifulSoup(response.text, "html.parser")
             risultati = []
             pettorali_nomi = {}
+            sanzioni_trovate = set()
             for row in soup.find_all("tr"):
                 cols = row.find_all("td")
                 if len(cols) > 3:
@@ -1086,15 +1081,23 @@ def calcola_punti(evento: str = None, utente=Depends(get_utente_corrente), db=De
                         pettorali_nomi[pettorale] = nome
                         if posizione.isdigit() and int(posizione) > 0:
                             risultati.append((int(posizione), pettorale, nome))
+                        row_text = normalize_name(" ".join(col.text for col in cols))
+                        for penalty, points in (("diffida", 20), ("ammonizione", 10),
+                                                ("espulsione", 50), ("squalifica", 50)):
+                            if penalty in row_text:
+                                sanzioni_trovate.add((pettorale, points))
             if not risultati:
                 raise ValueError("la pagina non contiene righe classifica valide")
 
             testo_pagina = soup.get_text(" ", strip=True)
-            sanzioni = []
-            sanzioni.extend((pettorale, 20) for pettorale in re.findall(r"Diffida al n\.\s*(\d+)", testo_pagina))
-            sanzioni.extend((pettorale, 10) for pettorale in re.findall(r"Ammonizione al n\.\s*(\d+)", testo_pagina))
-            sanzioni.extend((pettorale, 50) for pettorale in re.findall(r"(?:Espulsione|Squalifica) al n\.\s*(\d+)", testo_pagina))
-            gare_lette.append((gara, risultati, pettorali_nomi, sanzioni, float(gara.moltiplicatore)))
+            for pattern, points in (
+                (r"Diffida al n\.\s*(\d+)", 20),
+                (r"Ammonizione al n\.\s*(\d+)", 10),
+                (r"(?:Espulsione|Squalifica) al n\.\s*(\d+)", 50),
+            ):
+                sanzioni_trovate.update((bib, points) for bib in re.findall(pattern, testo_pagina, re.IGNORECASE))
+            sanzioni = list(sanzioni_trovate)
+            gare_lette.append((gara, risultati, pettorali_nomi, sanzioni))
         except Exception as exc:
             raise HTTPException(
                 status_code=502,
@@ -1105,25 +1108,25 @@ def calcola_punti(evento: str = None, utente=Depends(get_utente_corrente), db=De
     atleti_per_nome = {}
     atleti_per_id = {athlete.id: athlete for athlete in atleti}
     for athlete in atleti:
-        atleti_per_nome.setdefault((athlete.categoria, normalizza_nome(athlete.name)), athlete)
+        atleti_per_nome.setdefault((athlete.categoria, normalize_name(athlete.name)), athlete)
 
     punti_calcolati = defaultdict(int)
     categorie_calcolate = {}
     presenze_calcolate = defaultdict(int)
-    for gara, risultati, pettorali_nomi, sanzioni, moltiplicatore in gare_lette:
+    for gara, risultati, pettorali_nomi, sanzioni in gare_lette:
         atleti_per_pettorale = {}
         atleti_trovati = 0
         for pettorale, nome in pettorali_nomi.items():
-            athlete = atleti_per_nome.get((gara.categoria, normalizza_nome(nome)))
+            athlete = atleti_per_nome.get((gara.categoria, normalize_name(nome)))
             if athlete:
                 atleti_per_pettorale[pettorale] = athlete
                 atleti_trovati += 1
         for posizione, pettorale, nome in risultati:
-            athlete = atleti_per_nome.get((gara.categoria, normalizza_nome(nome)))
+            athlete = atleti_per_nome.get((gara.categoria, normalize_name(nome)))
             if not athlete:
                 continue
             key = (athlete.id, gara.evento)
-            punti_calcolati[key] += round(punti_base(posizione) * moltiplicatore)
+            punti_calcolati[key] += points_for_place(posizione)
             categorie_calcolate.setdefault(key, gara.categoria)
             presenze_calcolate[athlete.id] += 1
             atleti_per_pettorale[pettorale] = athlete
@@ -1178,59 +1181,26 @@ def calcola_punti(evento: str = None, utente=Depends(get_utente_corrente), db=De
 def importa_evento(url_index: str, evento: str, utente=Depends(get_utente_corrente), db=Depends(get_db)):
     if not utente.is_admin:
         raise HTTPException(status_code=403, detail="Non sei admin")
-    import requests
-    from bs4 import BeautifulSoup
-    
     try:
-        response = requests.get(url_index)
-        soup = BeautifulSoup(response.text, "html.parser")
-        
-        # Trova tutti i link alle classifiche
-        base_url = url_index.rsplit("/", 1)[0]
-        links = soup.find_all("a", href=True)
-        
+        response = http_requests.get(url_index, headers=ROLLERGAMES_HEADERS, timeout=20)
+        response.raise_for_status()
+        final_links = final_classification_links(response.text, url_index)
         gare_aggiunte = 0
-        for link in links:
-            href = link["href"]
-            testo = link.text.strip()
-            
-            # Prende solo i link .htm che sembrano classifiche
-            if href.endswith(".htm") and href != "index.htm":
-                url_gara = f"{base_url}/{href}"
-                
-                # Determina categoria dal nome del link
-                categoria = None
-                if "JUM" in href or "Junior Maschi" in testo: categoria = "Junior Maschi"
-                elif "JUF" in href or "Junior Femmin" in testo: categoria = "Junior Femminile"
-                elif "SEM" in href or "Senior Maschi" in testo: categoria = "Senior Maschi"
-                elif "SEF" in href or "Senior Femmin" in testo: categoria = "Senior Femminile"
-                elif "ALM" in href or "Allievi Maschi" in testo: categoria = "Allievi Maschi"
-                elif "ALF" in href or "Alliev" in testo: categoria = "Allieve Femminile"
-                elif "RAM" in href or "Ragazzi Maschi" in testo: categoria = "Ragazzi Maschi"
-                elif "RAF" in href or "Ragazz" in testo: categoria = "Ragazze Femminile"
-                
-                moltiplicatore = 1.2
-                
-                if categoria:
-                    # Controlla se è una staffetta
-                    try:
-                        res_gara = requests.get(url_gara)
-                        soup_gara = BeautifulSoup(res_gara.text, "html.parser")
-                        titolo = soup_gara.get_text()
-                        if "Staffetta" in titolo or "staffetta" in titolo:
-                            continue
-                    except:
-                        pass
-                    
-                    nuova_gara = Gara(
-
-                        url=url_gara,
-                        categoria=categoria,
-                        moltiplicatore=moltiplicatore,
-                        evento=evento
-                    )
-                    db.add(nuova_gara)
-                    gare_aggiunte += 1
+        for item in final_links:
+            result_response = http_requests.get(item["url"], headers=ROLLERGAMES_HEADERS, timeout=20)
+            result_response.raise_for_status()
+            if not parse_final_classification(result_response.text, item["categoria"]):
+                continue
+            gara = db.query(Gara).filter_by(evento=evento, url=item["url"]).first()
+            if gara:
+                gara.categoria = item["categoria"]
+                gara.moltiplicatore = "1"
+            else:
+                db.add(Gara(
+                    url=item["url"], categoria=item["categoria"],
+                    moltiplicatore="1", evento=evento,
+                ))
+            gare_aggiunte += 1
 
         evento_catalogo = db.query(EventoCatalogo).filter(EventoCatalogo.nome == evento).first()
         if not evento_catalogo:
@@ -1310,6 +1280,47 @@ def verifica_url_risultati(url):
     return url.strip()
 
 
+def riepilogo_risultati_finali(db, evento_id):
+    evento = db.query(EventoCatalogo).filter_by(id=evento_id).first()
+    if not evento or not evento.url_risultati:
+        expected = []
+    else:
+        expected = db.query(RisultatoGaraFinale).filter_by(
+            evento_id=evento_id, index_url=evento.url_risultati, atteso=True
+        ).all()
+    ready = [row for row in expected if row.risultati_json]
+    athletes_by_category_name = {}
+    athletes_by_name = {}
+    for athlete in db.query(Athlete).all():
+        normalized = normalize_name(athlete.name)
+        key = (athlete.categoria, normalized)
+        athletes_by_category_name.setdefault(key, []).append(athlete)
+        athletes_by_name.setdefault(normalized, []).append(athlete)
+
+    unmatched = {}
+    for race in ready:
+        try:
+            data = json.loads(race.risultati_json)
+        except (TypeError, ValueError):
+            continue
+        for entry in data.get("partecipanti", []):
+            if not match_unique_athlete(
+                entry.get("nome"), race.categoria, athletes_by_category_name, athletes_by_name
+            ):
+                unmatched[(race.categoria, entry.get("nome", ""))] = {
+                    "categoria": race.categoria, "atleta": entry.get("nome", ""),
+                }
+    total = len(expected)
+    completed = len(ready)
+    return {
+        "classifiche_totali": total,
+        "classifiche_pronte": completed,
+        "completo": bool(total) and completed == total,
+        "atleti_non_abbinati_count": len(unmatched),
+        "atleti_non_abbinati": list(unmatched.values())[:25],
+    }
+
+
 @app.get("/eventi/catalogo")
 def eventi_catalogo(utente=Depends(get_utente_corrente), db=Depends(get_db)):
     evento = db.query(EventoCatalogo).filter_by(stato="attivo").first()
@@ -1344,9 +1355,11 @@ def lista_eventi_catalogo_admin(utente=Depends(get_utente_corrente), db=Depends(
                 "fase": competition.fase if competition else None,
             })
         competitions_exist = bool(db.query(CompetizioneLega.id).filter_by(evento_id=event.id).first())
+        results_status = riepilogo_risultati_finali(db, event.id)
         result.append({"id": event.id, "nome": event.nome, "descrizione": event.descrizione,
                        "data_evento": event.data_evento, "url_risultati": event.url_risultati,
                        "stato": event.stato, "leghe_associate": leagues,
+                       "risultati_live": results_status,
                        "avviabile_globalmente": bool(leagues) and all(item["fase"] == "mercato_chiuso" for item in leagues),
                        "utilizzato": competitions_exist,
                        "modificabile": event.stato != "archiviato",
@@ -1402,6 +1415,7 @@ def attiva_evento_globale(evento_id: int, utente=Depends(get_utente_corrente), d
                 db.add(competizione)
         evento.stato = "attivo"
         db.commit()
+        programma_controllo_risultati(evento)
     except Exception:
         db.rollback()
         raise
@@ -1448,6 +1462,7 @@ def rimuovi_evento_globale(evento_id: int, utente=Depends(get_utente_corrente), 
         raise HTTPException(status_code=409, detail="Concludi tutte le competizioni prima di rimuovere l'evento corrente")
     evento.stato = "disponibile"
     db.commit()
+    programma_controllo_risultati(evento)
     return {"evento_id": evento.id, "stato": evento.stato}
 
 
@@ -1511,11 +1526,14 @@ def modifica_evento_catalogo(evento_id: int, req: EventoCatalogoCreate, utente=D
         )
     if utilizzato:
         evento.data_evento = req.data_evento
+        # The official result index may be added when the competition begins.
+        evento.url_risultati = verifica_url_risultati(req.url_risultati)
     else:
         evento.descrizione = req.descrizione
         evento.data_evento = req.data_evento
         evento.url_risultati = verifica_url_risultati(req.url_risultati)
     db.commit()
+    programma_controllo_risultati(evento)
     return {"message": "Evento aggiornato", "id": evento.id, "nome": evento.nome}
 
 
@@ -1610,6 +1628,7 @@ def avanza_competizione_lega(league_id: int, utente=Depends(get_utente_corrente)
         raise HTTPException(status_code=409, detail="La competizione non è pronta per la transizione successiva")
     comp.fase = destination
     db.commit()
+    programma_controllo_risultati(comp.evento)
     return {"competizione_id": comp.id, "fase": comp.fase}
 
 
@@ -1625,6 +1644,19 @@ def calcola_punti_competizione(competizione_id: int,
         raise HTTPException(status_code=409, detail="I risultati finalizzati sono immutabili")
     if comp.fase not in {"risultati_inseriti", "punteggi_calcolati"}:
         raise HTTPException(status_code=409, detail="La competizione non è pronta per il calcolo dei punti")
+    if comp.evento.url_risultati:
+        try:
+            aggiorna_risultati_finali_evento(db, comp.evento)
+        except Exception:
+            logger.exception("Aggiornamento classifiche fallito prima del calcolo competizione %s", comp.id)
+            raise HTTPException(status_code=503, detail="Non riesco a verificare ora le classifiche RollerGames; riprova tra poco")
+        live_status = riepilogo_risultati_finali(db, comp.evento_id)
+        if not live_status["classifiche_totali"] or not live_status["completo"]:
+            raise HTTPException(
+                status_code=409,
+                detail=("Classifiche finali ancora in aggiornamento: "
+                        f"{live_status['classifiche_pronte']}/{live_status['classifiche_totali']} disponibili"),
+            )
     rows = db.query(PuntiEvento).filter(PuntiEvento.evento == comp.evento.nome).all()
     if not rows:
         raise HTTPException(status_code=409, detail="Non risultano punti importati per questo evento")
@@ -1687,6 +1719,19 @@ def finalizza_competizione(competizione_id: int, conferma: bool = False,
         raise HTTPException(status_code=409, detail="Conferma esplicitamente di avere verificato l'anteprima dei risultati")
     if comp.fase != "punteggi_calcolati":
         raise HTTPException(status_code=409, detail="Calcola e verifica i punteggi prima della finalizzazione")
+    if comp.evento.url_risultati:
+        try:
+            aggiorna_risultati_finali_evento(db, comp.evento)
+        except Exception:
+            logger.exception("Aggiornamento classifiche fallito prima della finalizzazione competizione %s", comp.id)
+            raise HTTPException(status_code=503, detail="Non riesco a verificare ora le classifiche RollerGames; riprova tra poco")
+        live_status = riepilogo_risultati_finali(db, comp.evento_id)
+        if not live_status["classifiche_totali"] or not live_status["completo"]:
+            raise HTTPException(
+                status_code=409,
+                detail=("Classifiche finali ancora in aggiornamento: "
+                        f"{live_status['classifiche_pronte']}/{live_status['classifiche_totali']} disponibili"),
+            )
     source_points = db.query(PuntiCompetizione).filter_by(competizione_id=comp.id).all()
     if not source_points:
         raise HTTPException(status_code=409, detail="Non risultano punti calcolati per questa competizione")
@@ -2594,3 +2639,202 @@ def aggiungi_atleta_manuale_squadra(req: AggiungiAtletaManualeRequest, idempoten
 
 
 # Migrazione leghe v2 non più necessaria: il nuovo schema viene creato direttamente dai models.
+
+
+def aggiorna_risultati_finali_evento(db, evento):
+    """Fetch newly published official finals and refresh live FantaRoller points."""
+    if not evento.url_risultati or evento.stato != "attivo":
+        return None
+    index_response = http_requests.get(evento.url_risultati, headers=ROLLERGAMES_HEADERS, timeout=20)
+    index_response.raise_for_status()
+    links = final_classification_links(index_response.text, evento.url_risultati)
+    if not links:
+        logger.info("Nessuna classifica finale supportata per l'evento %s", evento.id)
+        return {"classifiche_totali": 0, "classifiche_pronte": 0}
+
+    stored_by_url = {
+        row.url: row for row in db.query(RisultatoGaraFinale).filter_by(evento_id=evento.id).all()
+    }
+    for row in stored_by_url.values():
+        row.atteso = False
+    for item in links:
+        row = stored_by_url.get(item["url"])
+        if row is None:
+            row = RisultatoGaraFinale(
+                evento_id=evento.id, index_url=evento.url_risultati,
+                url=item["url"], categoria=item["categoria"], atteso=True,
+            )
+            db.add(row)
+            stored_by_url[item["url"]] = row
+        row.categoria = item["categoria"]
+        row.index_url = evento.url_risultati
+        row.atteso = True
+        try:
+            response = http_requests.get(item["url"], headers=ROLLERGAMES_HEADERS, timeout=20)
+            response.raise_for_status()
+            parsed = parse_final_classification(response.text, item["categoria"])
+            if parsed:
+                row.risultati_json = json.dumps(parsed, ensure_ascii=False)
+                row.aggiornato_il = datetime.now(timezone.utc)
+        except Exception as exc:
+            # Keep a previously read final if RollerGames is temporarily unavailable.
+            logger.warning("Lettura classifica finale non riuscita (%s): %s", item["categoria"], exc)
+
+    db.flush()
+    status = riepilogo_risultati_finali(db, evento.id)
+    all_results = db.query(RisultatoGaraFinale).filter(
+        RisultatoGaraFinale.evento_id == evento.id,
+        RisultatoGaraFinale.index_url == evento.url_risultati,
+        RisultatoGaraFinale.risultati_json.isnot(None),
+    ).all()
+    if not all_results:
+        db.commit()
+        return status
+
+    athletes_by_category_name = {}
+    athletes_by_name = {}
+    for athlete in db.query(Athlete).all():
+        normalized = normalize_name(athlete.name)
+        key = (athlete.categoria, normalized)
+        athletes_by_category_name.setdefault(key, []).append(athlete)
+        athletes_by_name.setdefault(normalized, []).append(athlete)
+
+    points_by_athlete = {}
+    category_by_athlete = {}
+    participations_by_athlete = {}
+    for race in all_results:
+        try:
+            data = json.loads(race.risultati_json)
+        except (TypeError, ValueError):
+            continue
+        athletes_by_bib = {}
+        for participant in data.get("partecipanti", []):
+            athlete = match_unique_athlete(
+                participant.get("nome"), race.categoria,
+                athletes_by_category_name, athletes_by_name,
+            )
+            if athlete:
+                athletes_by_bib[participant["pettorale"]] = athlete
+        for result in data.get("risultati", []):
+            athlete = athletes_by_bib.get(result["pettorale"])
+            if athlete:
+                points_by_athlete[athlete.id] = points_by_athlete.get(athlete.id, 0) + points_for_place(result["posizione"])
+                category_by_athlete[athlete.id] = race.categoria
+                participations_by_athlete[athlete.id] = participations_by_athlete.get(athlete.id, 0) + 1
+        for penalty in data.get("sanzioni", []):
+            athlete = athletes_by_bib.get(penalty["pettorale"])
+            if athlete:
+                points_by_athlete[athlete.id] = points_by_athlete.get(athlete.id, 0) - int(penalty["punti"])
+                category_by_athlete[athlete.id] = race.categoria
+
+    if points_by_athlete:
+        db.query(PuntiEvento).filter(PuntiEvento.evento == evento.nome).delete(synchronize_session=False)
+        for athlete_id, points in points_by_athlete.items():
+            db.add(PuntiEvento(
+                atleta_id=athlete_id, evento=evento.nome,
+                categoria=category_by_athlete[athlete_id], punti=points,
+            ))
+        db.flush()
+        totals = {}
+        appearances = {}
+        for row in db.query(PuntiEvento).all():
+            totals[row.atleta_id] = totals.get(row.atleta_id, 0) + (row.punti or 0)
+            if row.evento != evento.nome:
+                appearances[row.atleta_id] = appearances.get(row.atleta_id, 0) + 1
+        for athlete in db.query(Athlete).all():
+            athlete.punti = totals.get(athlete.id, 0)
+            athlete.gare = appearances.get(athlete.id, 0) + participations_by_athlete.get(athlete.id, 0)
+
+        competitions = db.query(CompetizioneLega).filter_by(evento_id=evento.id).all()
+        for competition in competitions:
+            if competition.fase not in {"in_corso", "risultati_inseriti", "punteggi_calcolati"}:
+                continue
+            db.query(PuntiCompetizione).filter_by(competizione_id=competition.id).delete(synchronize_session=False)
+            db.add_all(
+                PuntiCompetizione(competizione_id=competition.id, atleta_id=athlete_id, punti=points)
+                for athlete_id, points in points_by_athlete.items()
+            )
+
+    db.commit()
+    logger.info(
+        "Risultati live evento %s: %s/%s classifiche finali, %s atleti con punti",
+        evento.id, status["classifiche_pronte"], status["classifiche_totali"], len(points_by_athlete),
+    )
+    return status
+
+
+def aggiorna_evento_attivo(event_id):
+    db = SessionLocal()
+    try:
+        if db.bind.dialect.name == "postgresql":
+            locked = db.execute(text("SELECT pg_try_advisory_xact_lock(20261130, 42)")).scalar()
+            if not locked:
+                db.rollback()
+                return {"riprova": True}
+        event = db.query(EventoCatalogo).filter_by(id=event_id, stato="attivo").first()
+        if not event or not event.url_risultati:
+            return {"interrompi": True}
+        # RollerGames may publish additional final classifications later;
+        # always re-read the index, even when all currently listed finals are ready.
+        return aggiorna_risultati_finali_evento(db, event)
+    except Exception:
+        db.rollback()
+        logger.exception("Controllo classifiche finali fallito per evento %s", event_id)
+        return {"errore": True}
+    finally:
+        db.close()
+
+
+def programma_controllo_risultati(evento):
+    signal = getattr(app.state, "segnale_monitor_risultati", None)
+    event_ids = getattr(app.state, "eventi_monitor_risultati", None)
+    if signal is None or event_ids is None:
+        return
+    if evento.stato == "attivo" and evento.url_risultati:
+        event_ids.add(evento.id)
+    else:
+        event_ids.discard(evento.id)
+    signal.set()
+
+
+async def _monitor_risultati_finali():
+    while True:
+        signal = app.state.segnale_monitor_risultati
+        await signal.wait()
+        signal.clear()
+        while app.state.eventi_monitor_risultati:
+            event_id = next(iter(app.state.eventi_monitor_risultati))
+            status = await asyncio.to_thread(aggiorna_evento_attivo, event_id)
+            if status and status.get("interrompi"):
+                app.state.eventi_monitor_risultati.discard(event_id)
+                continue
+            try:
+                await asyncio.wait_for(signal.wait(), timeout=300)
+            except asyncio.TimeoutError:
+                pass
+            signal.clear()
+
+
+@app.on_event("startup")
+async def avvia_monitor_risultati_finali():
+    app.state.eventi_monitor_risultati = set()
+    app.state.segnale_monitor_risultati = asyncio.Event()
+    db = SessionLocal()
+    try:
+        app.state.eventi_monitor_risultati.update(
+            row.id for row in db.query(EventoCatalogo.id).filter(
+                EventoCatalogo.stato == "attivo", EventoCatalogo.url_risultati.isnot(None)
+            ).all()
+        )
+    finally:
+        db.close()
+    app.state.monitor_risultati_finali = asyncio.create_task(_monitor_risultati_finali())
+    if app.state.eventi_monitor_risultati:
+        app.state.segnale_monitor_risultati.set()
+
+
+@app.on_event("shutdown")
+async def arresta_monitor_risultati_finali():
+    task = getattr(app.state, "monitor_risultati_finali", None)
+    if task:
+        task.cancel()

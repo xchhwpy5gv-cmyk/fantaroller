@@ -38,6 +38,7 @@ from main import (
     SessionLocal,
     Squadra,
     TransazioneMercato,
+    RisultatoGaraFinale,
     User,
     acquista_atleta,
     apri_mercato_lega,
@@ -56,6 +57,7 @@ from main import (
     classifica_lega,
     chiudi_mercato_lega,
     calcola_punti,
+    aggiorna_risultati_finali_evento,
     crea_evento_catalogo,
     create_league,
     lista_atleti,
@@ -241,10 +243,11 @@ class Listone2027Tests(unittest.TestCase):
     def test_import_preview_uses_backend_listone_when_scraper_folder_is_not_deployed(self):
         package_dir = Path(tempfile.mkdtemp(prefix="fantaroller-backend-package-test-"))
         self.addCleanup(shutil.rmtree, package_dir)
-        for filename in ("main.py", "models.py", "database.py", "schemas.py", "listone.json"):
+        for filename in ("main.py", "models.py", "database.py", "schemas.py", "listone.json", "live_results.py"):
             shutil.copy2(REPOSITORY / "backend" / filename, package_dir / filename)
 
         database_path = Path(_TEST_DATABASE.name) / "railway-package-test.sqlite3"
+        expected_count = len(json.loads((package_dir / "listone.json").read_text(encoding="utf-8")))
         environment = os.environ.copy()
         environment["DATABASE_URL"] = f"sqlite:///{database_path}"
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -253,7 +256,7 @@ class Listone2027Tests(unittest.TestCase):
             "db=main.SessionLocal(); "
             "result=main.import_athletes(dry_run=True, "
             "utente=SimpleNamespace(is_admin=1), db=db); "
-            "assert result['atleti_listone']==1226 and result['importabile']; "
+            f"assert result['atleti_listone']=={expected_count} and result['importabile']; "
             "print('BACKEND_ONLY_LISTONE_OK', result['atleti_listone']); db.close()"
         )
         result = subprocess.run(
@@ -265,7 +268,7 @@ class Listone2027Tests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("BACKEND_ONLY_LISTONE_OK 1226", result.stdout)
+        self.assertIn(f"BACKEND_ONLY_LISTONE_OK {expected_count}", result.stdout)
 
     def test_migration_is_idempotent_and_creates_unique_tessera_index(self):
         ensure_athlete_listone_columns()
@@ -423,7 +426,7 @@ class Listone2027Tests(unittest.TestCase):
             calcola_punti(evento="Sanzioni test", utente=user, db=self.db)
             calcola_punti(evento="Sanzioni test", utente=user, db=self.db)
 
-        expected = [210, 167, 115, 93, 121, 110, 66, 44, 44, 11, -50]
+        expected = [190, 150, 100, 80, 110, 100, 60, 40, 40, 10, -50]
         expected_gare = [2] * 10 + [0]
         for athlete, points, races in zip(athletes, expected, expected_gare):
             self.db.refresh(athlete)
@@ -445,6 +448,89 @@ class Listone2027Tests(unittest.TestCase):
             competizione_id=comp.id, squadra_id=squad.id,
         ).one()
         self.assertEqual(standing.punti_totali, expected[0] + (squad.punti_bonus or 0))
+
+    def test_live_final_classifications_update_points_progressively_without_multipliers(self):
+        user, league, _, _ = self.make_team()
+        # RollerGames can still label the result with the athlete's previous season category.
+        first = Athlete(name="ANGELUCCI EVA", categoria="Ragazze Femminile", punti=0, prezzo=10,
+                        prezzo_precedente=10, gare=0, malus=0, visibile=1)
+        second = Athlete(name="ROSSI MARTA", categoria="Ragazzi Maschi", punti=0, prezzo=10,
+                         prezzo_precedente=10, gare=0, malus=0, visibile=1)
+        third = Athlete(name="NERI LUCIA", categoria="Allieve Femminile", punti=0, prezzo=10,
+                        prezzo_precedente=10, gare=0, malus=0, visibile=1)
+        self.db.add_all([first, second, third])
+        event = EventoCatalogo(
+            nome="Trofeo live test", stato="attivo",
+            url_risultati="https://attivita.rollergames.it/corsa/bacheca_virtuale/segretari/1/index.php",
+        )
+        self.db.add(event)
+        self.db.flush()
+        comp = CompetizioneLega(league_id=league.id, evento_id=event.id, numero=1, fase="risultati_inseriti")
+        self.db.add(comp)
+        _, finalized_league, _, _ = self.make_team(
+            username="admin-finalized-test", league_name="Lega già finalizzata",
+        )
+        self.db.add(CompetizioneLega(
+            league_id=finalized_league.id, evento_id=event.id, numero=1, fase="finalizzato",
+        ))
+        self.db.commit()
+
+        index = """
+        <a href="show.php?fn=ALF_1.htm">Classifica finale</a>
+        <a href="show.php?fn=RAM_2.htm">Classifica finale</a>
+        """
+        first_page = """
+        <h3>500 m Sprint ALLIEVI F - CLASSIFICA FINALE</h3>
+        <table><tr><td>1</td><td>152</td><td>ANGELUCCI EVA</td><td>CLUB</td><td>43.2</td><td>25</td><td>Ammonizione</td></tr>
+        <tr><td>2</td><td>250</td><td>ATLETA FUORI LISTONE</td><td>CLUB</td><td>44.0</td><td>21</td></tr></table>
+        """
+        pending_page = "<h3>300 m Sprint RAGAZZI M - CLASSIFICA FINALE</h3><table></table>"
+        completed_page = """
+        <h3>300 m Sprint RAGAZZI M - CLASSIFICA FINALE</h3>
+        <table><tr><td>2</td><td>311</td><td>ROSSI MARTA</td><td>CLUB</td><td>43.2</td><td>21</td></tr></table>
+        """
+        response = lambda body: SimpleNamespace(text=body, raise_for_status=lambda: None)
+        with patch("main.http_requests.get", side_effect=[response(index), response(first_page), response(pending_page)]):
+            first_status = aggiorna_risultati_finali_evento(self.db, event)
+        self.assertEqual((first_status["classifiche_pronte"], first_status["classifiche_totali"]), (1, 2))
+        self.assertFalse(first_status["completo"])
+        self.assertEqual(self.db.query(PuntiEvento).filter_by(evento=event.nome, atleta_id=first.id).one().punti, 90)
+        self.assertEqual(self.db.query(PuntiCompetizione).filter_by(competizione_id=comp.id, atleta_id=first.id).one().punti, 90)
+        self.assertEqual(self.db.query(Athlete).filter_by(id=first.id).one().gare, 1)
+        self.assertEqual(self.db.query(CompetizioneLega).filter_by(id=comp.id).one().fase, "risultati_inseriti")
+        self.assertEqual(first_status["atleti_non_abbinati_count"], 1)
+        with patch("main.http_requests.get", side_effect=[response(index), response(first_page), response(pending_page)]):
+            with self.assertRaises(HTTPException) as pending_calculation:
+                calcola_punti_competizione(comp.id, utente=user, db=self.db)
+        self.assertEqual(pending_calculation.exception.status_code, 409)
+
+        with patch("main.http_requests.get", side_effect=[response(index), response(first_page), response(completed_page)]):
+            final_status = aggiorna_risultati_finali_evento(self.db, event)
+        self.assertTrue(final_status["completo"])
+        self.assertEqual(self.db.query(PuntiEvento).filter_by(evento=event.nome, atleta_id=first.id).one().punti, 90)
+        self.assertEqual(self.db.query(PuntiEvento).filter_by(evento=event.nome, atleta_id=second.id).one().punti, 85)
+        self.assertEqual(self.db.query(Athlete).filter_by(id=second.id).one().gare, 1)
+        self.assertEqual(self.db.query(CompetizioneLega).filter_by(id=comp.id).one().fase, "risultati_inseriti")
+
+        with patch("main.http_requests.get", side_effect=[response(index), response(first_page), response(completed_page)]):
+            calculated = calcola_punti_competizione(comp.id, utente=user, db=self.db)
+        self.assertEqual(calculated["atleti_con_punti"], 2)
+        self.assertEqual(self.db.query(CompetizioneLega).filter_by(id=comp.id).one().fase, "punteggi_calcolati")
+
+        # The index can gain another final after the currently listed set is complete.
+        index_with_new_final = index + '<a href="show.php?fn=ALF_3.htm">Classifica finale</a>'
+        new_final = """
+        <h3>1000 m Sprint ALLIEVI F - CLASSIFICA FINALE</h3>
+        <table><tr><td>3</td><td>312</td><td>NERI LUCIA</td><td>CLUB</td><td>45.1</td><td>18</td></tr></table>
+        """
+        with patch("main.http_requests.get", side_effect=[
+            response(index_with_new_final), response(first_page), response(completed_page), response(new_final),
+        ]):
+            later_status = aggiorna_risultati_finali_evento(self.db, event)
+        self.assertEqual((later_status["classifiche_pronte"], later_status["classifiche_totali"]), (3, 3))
+        self.assertEqual(self.db.query(PuntiEvento).filter_by(evento=event.nome, atleta_id=third.id).one().punti, 75)
+        self.assertEqual(self.db.query(PuntiCompetizione).filter_by(competizione_id=comp.id, atleta_id=third.id).one().punti, 75)
+        self.assertEqual(self.db.query(Athlete).filter_by(id=third.id).one().gare, 1)
 
     def test_scrape_failure_or_empty_page_keeps_saved_points_unchanged(self):
         user, _, _, athletes = self.make_team([LISTONE[0]])
